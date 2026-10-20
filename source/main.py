@@ -301,13 +301,15 @@ def _make_draw_hotbar(pygame, original):
 
 
 def _make_draw_retained_gpu_layer(original):
-    def patched(self, cache_id, ctx, state_key, draw):
+    def patched(self, cache_id, ctx, state_key, draw, *args, **kwargs):
+        # Forward any extra arguments the game adds (e.g. ``settled_key``) so
+        # this wrapper keeps working across game updates.
         if cache_id == "hud:hotbar":
             state_key = state_key + (
                 _custom_pos[0], _dragging[0],
                 tuple(sorted(_slot_enabled.items())),
                 _active_fighter_estimate[0], _known_capacity[0])
-        return original(self, cache_id, ctx, state_key, draw)
+        return original(self, cache_id, ctx, state_key, draw, *args, **kwargs)
     return patched
 
 

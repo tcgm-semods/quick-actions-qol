@@ -407,7 +407,7 @@ def _on_startup(host, pygame, screen):
                    "combat detected from targets only")
 
 
-def _on_shutdown(**_kwargs):
+def _on_shutdown(*_args, **_kwargs):
     if _patched_class is None:
         return
     if _original_draw_hotbar is not None:

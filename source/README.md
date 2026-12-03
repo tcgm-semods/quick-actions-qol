@@ -6,13 +6,12 @@ Two quality-of-life changes to the Quick Actions (hotbar) panel:
    "QUICK ACTIONS" header and remembers where it was put, so this mod
    leaves dragging to the game.
 2. **Fighter auto-launch** -- while in combat, locked fighter/fabricator
-   hotbar slots fire automatically every ~0.25s (about as fast as an
-   attentive player mashing the key -- not superhuman). Each slot gets a
-   lightning-bolt badge to lock it on or off, and a "FIGHTERS: n" readout
-   tracks how many are out, since the game itself never tells the client
-   that number.
+   hotbar slots fire automatically, one pass every 250-600ms (random). Each slot gets a
+   lightning-bolt badge to lock it on or off, and a "FIGHTERS: used/total"
+   readout shows the game's own fighter slot count.
 
-Fighter counts are inferred from combat-log lines ("Deployed N ... as one
-wing.", "Launched ...", "returned and retired", "... destroyed.", "No fighter
-wing slot is free"), verified against real logs from the `chat-log-recorder`
-mod. If auto-launch ever drifts out of sync, check those logs first.
+Capacity is read straight from the game (the Fighter Control window's
+"used/total" header), not inferred from the chat log. Each pass fills the
+free slots from the locked slots in hotbar order: a slot keeps firing while
+it has charges (fabricators fire their upgrade ranks highest first) and the
+next locked slot only gets a turn once it has nothing left to launch.

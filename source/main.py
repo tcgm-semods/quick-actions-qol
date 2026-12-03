@@ -11,26 +11,18 @@
    the player is "in combat". Each fighter/fabricator hotbar slot gets its
    own small lock badge in its corner, toggled independently -- only the
    first such slot ever seen is locked on by default. Whenever any such
-   slot exists, a small "FIGHTERS: n" (or "n/cap" once capacity is
-   discovered) readout is drawn in the panel's left margin.
+   slot exists, a small "FIGHTERS: used/total" readout is drawn in the
+   panel's left margin.
 
-   The game exposes no live "currently deployed fighter count" client-side,
-   so this mod tracks it itself from the server's own chat_log feedback:
-     * "Deployed N <Fighter> fighter(s) as one wing."  -> +1 (a wing is one
-       slot on the server, whatever N is)
-     * "Launched <Fighter>."                           -> +1 (cargo fighter)
-     * "Fighter wing returned and retired." / "<Fighter> destroyed."
-                                                        -> -1
-     * "Ship swap retired N fighter wing(s)."           -> -N
-     * "Cannot deploy|launch: No fighter wing slot is free."
-                                                        -> capacity reached
-   Counting confirmations rather than our own sends matters since 0.5.82:
-   a held hotbar key now makes the SERVER repeat the launch (HOTBAR_HOLD),
-   so most launches never pass through _hotbar_activate_slot at all.
-   Only the "no fighter wing slot is free" refusal sets the capacity; the
-   other "Cannot deploy: ..." lines (companion still charging, no hangar
-   capacity, ship must be flying) say nothing about how many are out.
-   All wordings were taken from chat-log-recorder logs of real sessions.
+   Capacity is read verbatim from the game: the Fighter Control window's
+   header "used/total" is host._fighter_slot_counts, streamed by the server
+   with every FABRICATOR_STATE. Nothing is parsed from the chat log.
+
+   Each pass (one press, after its own random gap) fills a free slot (total - used - launches still in flight)
+   from the locked slots in hotbar order: a slot keeps firing while it has a
+   charge ready (a fabricator slot fires its upgrade ranks highest first,
+   see hotbar_ranks.pick), and only when it has nothing left does the next
+   locked slot get a turn.
 
 The badges are drawn inside the retained GPU layer "hud:hotbar", whose
 state key is built in Client.py's render loop and knows nothing of this
@@ -41,7 +33,7 @@ Badge clicks are handled through the client.event hook and consumed, so a
 click on a badge toggles it without also firing the slot under it.
 """
 import os
-import re
+import random
 import time
 
 _icons = {}
@@ -50,7 +42,6 @@ _install_path = [None]
 _original_draw_hotbar = None
 _original_draw_retained_gpu_layer = None
 _original_register_hit = None
-_original_chat_log = None
 _patched_class = None
 
 # ── Auto-launch state ────────────────────────────────────────────────────
@@ -62,24 +53,23 @@ _defaults_initialized = [False]
 _last_hit_time = [0.0]
 _last_launch_attempt = [0.0]
 _COMBAT_WINDOW_S = 12.0
-_LAUNCH_CHECK_INTERVAL_S = 0.25
+# Gap before the next launch pass, drawn fresh after each pass.
+_LAUNCH_CHECK_MIN_S = 0.250
+_LAUNCH_CHECK_MAX_S = 0.600
+_next_launch_gap = [_LAUNCH_CHECK_MAX_S]
 
-_active_fighter_estimate = [0]
-_known_capacity = [None]
 _mod_logger = [None]
 _warned = set()
+
+# Launches we sent that the game's used/total count has not shown yet, as
+# send times; and the "used" last seen, to tell when the count caught up.
+_pending_launches = []
+_last_used = [None]
+_PENDING_HOLD_S = 1.0
 
 # Populated every draw call so the event handler can hit-test against the
 # exact rects currently on screen.
 _slot_badge_rects = {}
-
-_WING_DEPLOYED_RE = re.compile(
-    r"deployed\s+\d+\s+.+?fighter\(s\)\s+as one wing")
-_LAUNCHED_RE = re.compile(r"launched\s+(.+?)\.?\s*$")
-_SWAP_RETIRED_RE = re.compile(r"retired\s+(\d+)\s+fighter wing")
-# Chat item links (chat_item_links.LINK_RE): "[[item:<cls>:<type>:<rarity>|<name>]]"
-# -- reduce to the name so a linked fighter name still matches.
-_ITEM_LINK_RE = re.compile(r"\[\[item:[^|\]]*\|([^\[\]|]*)\]\]")
 
 
 def _warn_once(key, msg, *args):
@@ -88,6 +78,16 @@ def _warn_once(key, msg, *args):
     _warned.add(key)
     if _mod_logger[0] is not None:
         _mod_logger[0].warning(msg, *args)
+
+
+def _slot_counts(host):
+    """(used, total) fighter slots, exactly as the Fighter Control window's
+    header shows them; None when the server sent none."""
+    counts = getattr(host, "_fighter_slot_counts", None)
+    try:
+        return int(counts[0]), int(counts[1])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
 
 
 def _qualifying_slots(host):
@@ -185,16 +185,13 @@ def _draw_overlay(self, pygame, screen, real_win_w):
             screen, (56, 88, 138), box, 1, border_radius=self._s(3))
         screen.blit(label, (box.x + pad_t, box.y + pad_t))
 
-    # Live readout of the fighter-slot bookkeeping, in the panel's left
-    # margin, so the estimate/known-capacity can be sanity-checked at a
-    # glance.
+    # The game's own used/total fighter slot count (the Fighter Control
+    # header), in the panel's left margin.
     panel = getattr(self, "_hotbar_panel_rect", None)
-    if panel is not None and any(True for _ in _qualifying_slots(self)):
-        cap = _known_capacity[0]
-        count_text = (
-            f"FIGHTERS: {_active_fighter_estimate[0]}/{cap}"
-            if cap is not None
-            else f"FIGHTERS: {_active_fighter_estimate[0]}")
+    counts = _slot_counts(self)
+    if (panel is not None and counts is not None
+            and any(True for _ in _qualifying_slots(self))):
+        count_text = f"FIGHTERS: {counts[0]}/{counts[1]}"
         count_font = self._instrument_font(10, bold=True)
         count_label = count_font.render(
             count_text, True, (185, 215, 250))
@@ -239,7 +236,7 @@ def _make_draw_retained_gpu_layer(pygame, original):
                      if rect.collidepoint(mouse)), None)
                 state_key = tuple(state_key) + (
                     tuple(sorted(_slot_enabled.items())), hovered,
-                    _active_fighter_estimate[0], _known_capacity[0])
+                    _slot_counts(self))
             except Exception:
                 pass
         return original(self, cache_id, ctx, state_key, draw, *args, **kwargs)
@@ -260,67 +257,6 @@ def _make_register_hit(original):
     return patched
 
 
-def _fighter_names(host):
-    """Lower-case display names of the cargo fighters this pilot has, from
-    the hotbar bindings and the inventory, to recognise "Launched X." lines."""
-    names = set()
-    for binding in list(getattr(host, "_hotbar", None) or []):
-        if binding and binding.get("item_category") == "fighter":
-            names.add(str(binding.get("display_name") or "").strip().lower())
-    for row in list(getattr(host, "_inventory", None) or []):
-        try:
-            if row.get("item_category") == "fighter":
-                names.add(str(row.get("display_name") or "").strip().lower())
-        except Exception:
-            continue
-    names.discard("")
-    return names
-
-
-def _on_chat_line(host, text):
-    lower = _ITEM_LINK_RE.sub(lambda m: m.group(1), str(text)).strip().lower()
-    if ("fighter" in lower or "destroyed" in lower or "wing" in lower
-            or "launched" in lower) and _mod_logger[0] is not None:
-        _mod_logger[0].info("chat_log fighter-related line: %r", text)
-
-    if "no fighter wing slot is free" in lower:
-        # Refused for capacity: whatever is out now is the cap. (Launches
-        # are only counted once confirmed, so there is nothing to undo.)
-        _known_capacity[0] = _active_fighter_estimate[0]
-        return
-    if lower.startswith("cannot"):
-        return
-    if _WING_DEPLOYED_RE.search(lower):
-        _active_fighter_estimate[0] += 1
-        return
-    launched = _LAUNCHED_RE.match(lower)
-    if launched and launched.group(1).strip() in _fighter_names(host):
-        _active_fighter_estimate[0] += 1
-        return
-    swap = _SWAP_RETIRED_RE.search(lower)
-    if swap:
-        _active_fighter_estimate[0] = max(
-            0, _active_fighter_estimate[0] - int(swap.group(1)))
-        return
-    if "returned and retired" in lower or lower.endswith("destroyed."):
-        # "Fighter wing returned and retired." -- a wing came back on its
-        # own; "<Fighter> destroyed." -- a wing was wiped out. Either way
-        # the slot it held is free again.
-        _active_fighter_estimate[0] = max(
-            0, _active_fighter_estimate[0] - 1)
-
-
-def _make_chat_log(original):
-    def patched(self, text, *args, **kwargs):
-        result = original(self, text, *args, **kwargs)
-        try:
-            _on_chat_line(self, text)
-        except Exception:
-            pass
-        return result
-    return patched
-
-
 def _in_combat(host):
     now = time.monotonic()
     if now - _last_hit_time[0] < _COMBAT_WINDOW_S:
@@ -332,38 +268,63 @@ def _in_combat(host):
     return False
 
 
+def _free_slots(host, now):
+    """Fighter slots a launch can still take: the game's total - used, less
+    launches we sent that its count has not shown yet. None when the server
+    sends no count (then one launch per pass, and the server refuses extras)."""
+    counts = _slot_counts(host)
+    if counts is None:
+        _last_used[0] = None
+        del _pending_launches[:]
+        return None
+    used, total = counts
+    if _last_used[0] is not None and used > _last_used[0]:
+        # The count caught up with that many of our launches.
+        del _pending_launches[:used - _last_used[0]]
+    _last_used[0] = used
+    _pending_launches[:] = [
+        t for t in _pending_launches if now - t < _PENDING_HOLD_S]
+    return total - used - len(_pending_launches)
+
+
 def _try_auto_launch(host):
     _ensure_slot_defaults(host)
     now = time.monotonic()
-    if now - _last_launch_attempt[0] < _LAUNCH_CHECK_INTERVAL_S:
+    if now - _last_launch_attempt[0] < _next_launch_gap[0]:
         return
     if not _in_combat(host):
         return
     _last_launch_attempt[0] = now
+    _next_launch_gap[0] = random.uniform(
+        _LAUNCH_CHECK_MIN_S, _LAUNCH_CHECK_MAX_S)
 
     hotbar = getattr(host, "_hotbar", None)
     if not hotbar:
         return
+    free = _free_slots(host, now)
+    if free is not None and free <= 0:
+        return
+    # ONE press per pass, so every press waits out its own random gap.
+    # Locked slots in hotbar order: a slot keeps getting the pass while it
+    # has a charge ready, and only then does the next one get a turn.
     for slot_idx, binding in enumerate(hotbar):
         if not binding or not _slot_enabled.get(slot_idx, False):
-            continue
-        cap = _known_capacity[0]
-        if cap is not None and _active_fighter_estimate[0] >= cap:
             continue
         category = binding.get("item_category")
         if category == "fighter":
             if host._hotbar_find_cargo_key(binding) is None:
                 continue
-            host._hotbar_activate_slot(slot_idx)
         elif category == "fabricator":
-            fab_type = str(binding.get("item_type") or "")
-            state = (getattr(host, "_fabricator_charge_states", None)
-                     or {}).get(fab_type)
-            if state is None or state.get("status") != "ready":
+            # The slot stands for every fitted upgrade rank of its type;
+            # _hotbar_pick_rank is what a press fires (highest rank with a
+            # charge ready, less presses still on their way).
+            if host._hotbar_pick_rank(binding) is None:
                 continue
-            host._hotbar_activate_slot(slot_idx)
-        # The estimate is raised by the server's confirmation line, see
-        # _on_chat_line.
+        else:
+            continue
+        host._hotbar_activate_slot(slot_idx)
+        _pending_launches.append(now)
+        return
 
 
 def _on_frame_begin(host, render_target):
@@ -421,7 +382,7 @@ _badge_press = [False]
 
 def _on_startup(host, pygame, screen):
     global _original_draw_hotbar, _original_draw_retained_gpu_layer
-    global _original_register_hit, _original_chat_log, _patched_class
+    global _original_register_hit, _patched_class
 
     _load_icons(pygame, _install_path[0])
 
@@ -445,13 +406,6 @@ def _on_startup(host, pygame, screen):
         _warn_once("nohit", "quick-actions-qol: register_hit missing; "
                    "combat detected from targets only")
 
-    if hasattr(cls, "chat_log"):
-        _original_chat_log = cls.chat_log
-        cls.chat_log = _make_chat_log(_original_chat_log)
-    else:
-        _warn_once("nochat", "quick-actions-qol: chat_log missing; "
-                   "fighter count will not update")
-
 
 def _on_shutdown(**_kwargs):
     if _patched_class is None:
@@ -462,8 +416,6 @@ def _on_shutdown(**_kwargs):
         _patched_class._draw_retained_gpu_layer = _original_draw_retained_gpu_layer
     if _original_register_hit is not None:
         _patched_class.register_hit = _original_register_hit
-    if _original_chat_log is not None:
-        _patched_class.chat_log = _original_chat_log
 
 
 def apply(api):
